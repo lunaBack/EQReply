@@ -18,11 +18,13 @@ import urllib.request
 
 try:
     from . import memory_layers
+    from . import data_boundary
     from .jev_client import _api_key, redact_secrets
     from .memory import RETRIEVAL_TOP_K, _same_msg, _terms
     from .providers import LLM_ENV, OPENROUTER_BASE
 except ImportError:  # 直接脚本运行
     import memory_layers
+    import data_boundary
     from jev_client import _api_key, redact_secrets
     from memory import RETRIEVAL_TOP_K, _same_msg, _terms
     from providers import LLM_ENV, OPENROUTER_BASE
@@ -69,6 +71,7 @@ def _endpoint(provider: str, base_url: str | None) -> tuple[str, str]:
 
 def _embed_batch(texts: list[str], *, model: str, base: str, key: str,
                  timeout: float = 30.0) -> list[list[float]]:
+    data_boundary.require_cloud_allowed("retrieval", endpoint=base)
     body = json.dumps({"model": model, "input": texts}, ensure_ascii=False).encode("utf-8")
     last = ""
     for attempt in range(4):
@@ -133,10 +136,21 @@ def embed_texts(texts, *, model: str = DEFAULT_EMBEDDING_MODEL,
                 provider: str = "openrouter", base_url: str | None = None,
                 timeout: float = 30.0) -> list[list[float]]:
     """批量 embedding；超过 EMBED_BATCH 自动分批。失败抛 SemanticError。"""
+    data_boundary.require_cloud_allowed("retrieval", endpoint=base_url or OPENROUTER_BASE)
     items = [str(t or "") for t in (texts or [])]
     if not items:
         return []
     base, key = _endpoint(provider, base_url)
+    redacted_items, summary = data_boundary.redact_payload(items)
+    items = [str(x or "") for x in redacted_items]
+    data_boundary.record_manifest(data_boundary.build_outbound_manifest(
+        "retrieval",
+        provider=provider,
+        model=model,
+        endpoint=base,
+        payload_chars=sum(len(x) for x in items),
+        redaction_summary=summary,
+    ))
     out: list[list[float]] = []
     for i in range(0, len(items), EMBED_BATCH):
         out.extend(_embed_batch(items[i:i + EMBED_BATCH], model=model, base=base, key=key,
@@ -300,11 +314,14 @@ def hybrid_retrieve(store, chat: str, query_texts, *, exclude_ids=(),
     """语义 + 关键词混合检索；embedding 失败直接抛 SemanticError，由调用方回退关键词。"""
     if top_k <= 0:
         return []
+    exclude = {int(x) for x in (exclude_ids or []) if str(x).lstrip("-").isdigit()}
+    # 本地模式下没有自带 embedder 就绝不出网，直接走关键词检索。
+    if embed_fn is None and not data_boundary.allows_cloud("retrieval"):
+        return store.retrieve(chat, query_texts, exclude_ids=exclude, top_k=top_k)
     model = model or DEFAULT_EMBEDDING_MODEL
     revision = store.summary_revision(chat)
     data = store.load(chat)
     msgs = data.get("messages", [])
-    exclude = {int(x) for x in (exclude_ids or []) if str(x).lstrip("-").isdigit()}
     query = " ".join(str(t or "") for t in (query_texts or [])).strip()
     qnorm = _norm_text(query)
     if not msgs or not qnorm:
@@ -351,6 +368,11 @@ def warm_cache(store, chat: str, *, provider: str = "openrouter",
                timeout: float = 60.0, embed_fn=None) -> dict:
     """后台预热：把当前存档里缺失的消息向量一次补齐（不查 query）。失败抛 SemanticError。"""
     model = model or DEFAULT_EMBEDDING_MODEL
+    # 本地模式下没有自带 embedder 就绝不出网，直接报跳过。
+    if embed_fn is None and not data_boundary.allows_cloud("retrieval"):
+        return {"embedded": 0,
+                "total": len(_load_cache(store, chat, model).get("vectors") or {}),
+                "skipped": "local_only"}
     revision = store.summary_revision(chat)
     msgs = store.load(chat).get("messages", [])
     before = len(_load_cache(store, chat, model).get("vectors") or {})

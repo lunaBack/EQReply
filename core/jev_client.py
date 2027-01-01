@@ -19,9 +19,11 @@ from typing import NoReturn
 try:  # 当模块导入 / 当脚本直接跑 都能用
     from .providers import (ENV_VARS, JEV_ENV, JEV_PROVIDERS, LEGACY,
                             OPENROUTER_DECISIONS, OPENROUTER_KEY_URL, TYPESAFE_BASE)
+    from . import data_boundary
 except ImportError:
     from providers import (ENV_VARS, JEV_ENV, JEV_PROVIDERS, LEGACY,
                            OPENROUTER_DECISIONS, OPENROUTER_KEY_URL, TYPESAFE_BASE)
+    import data_boundary
 
 MAX_RETRIES = 3
 
@@ -93,6 +95,18 @@ def ask(state: dict, questions: dict, timeout: float = 20,
     两条路返回的 dict 形状一模一样，429/529 都会退避重试。绝不打印或写出 key。
     """
     spec = JEV_PROVIDERS.get(provider) or JEV_PROVIDERS["openrouter"]
+    # 出网闸门：先判定模式，再脱敏 state（questions 是固定题库，不动），再记出网清单。
+    endpoint = TYPESAFE_BASE if provider == "typesafe" else OPENROUTER_DECISIONS
+    data_boundary.require_cloud_allowed("intent", endpoint=endpoint)
+    state, summary = data_boundary.redact_payload(state)
+    data_boundary.record_manifest(data_boundary.build_outbound_manifest(
+        "intent",
+        provider=provider,
+        model=model or spec.default,
+        endpoint=endpoint,
+        payload_chars=len(json.dumps(state, ensure_ascii=False)),
+        redaction_summary=summary,
+    ))
     key = _api_key(JEV_ENV)  # 两家共用同一把 key，换来源不用重填
     model = model or spec.default
     if provider == "typesafe":
@@ -205,6 +219,8 @@ def _check_openrouter_key(key: str, timeout: float) -> None:
 
 def list_models(provider: str, key: str, timeout: float = 10) -> list[str]:
     """某家能用的 Jev 模型 id，去重排序。失败抛 JevError（设置页直接显示这句话）。"""
+    data_boundary.require_cloud_allowed(
+        "intent", endpoint=TYPESAFE_BASE if provider == "typesafe" else OPENROUTER_KEY_URL)
     if provider == "typesafe":
         import typesafe_sdk
 

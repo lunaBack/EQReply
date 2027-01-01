@@ -12,8 +12,10 @@ from functools import lru_cache
 
 try:  # 当模块导入 / 当脚本直接跑 都能用
     from .jev_client import JevError, _fail
+    from . import data_boundary
 except ImportError:
     from jev_client import JevError, _fail
+    import data_boundary
 
 # Anthropic 开思考模式时的预算：起草三句话用不上更多；max_tokens 必须比它大，下面会兜住
 _THINK_BUDGET = 2048
@@ -25,26 +27,46 @@ def _turns(user_turns: list[str], assistant: str = "assistant") -> list[dict]:
             for i, text in enumerate(user_turns)]
 
 
-def chat(protocol, base_url, api_key, model, system, user_turns, **kwargs):
+def chat(protocol, base_url, api_key, model, system, user_turns, *,
+         stage: str = "drafting", **kwargs):
     if kwargs.get("fast"):
-        return _chat(protocol, base_url, api_key, model, system, user_turns, **kwargs)
+        return _chat(protocol, base_url, api_key, model, system, user_turns,
+                     stage=stage, **kwargs)
     if __package__:
         from . import runtime
     else:
         import runtime
-    return runtime.request(_chat, protocol, base_url, api_key, model, system, user_turns, **kwargs)
+    return runtime.request(_chat, protocol, base_url, api_key, model, system, user_turns,
+                           stage=stage, **kwargs)
 
 
 def _chat(protocol: str, base_url: str | None, api_key: str, model: str, system: str,
          user_turns: list[str], *, temperature: float = 1.0, max_tokens: int = 400,
          thinking: bool = False, extra_body: dict | None = None,
-         headers: dict | None = None, timeout: float = 30, fast: bool = False, on_chunk=None, cancelled=None) -> str:
+         headers: dict | None = None, timeout: float = 30, fast: bool = False, on_chunk=None,
+         cancelled=None, stage: str = "drafting") -> str:
     """发一轮对话，返回模型输出的纯文本。
 
     user_turns: 用户/助手交替的文本，奇数条，首尾都是用户说的（追问补齐候选就是 3 条）。
     thinking: 思考模式。OpenAI 协议没有统一字段，各家自己的开关由调用方经 extra_body 带进来；
               anthropic / gemini 是协议自带的参数，这里直接处理。
+    stage: 数据边界阶段名，出网前先过 core.data_boundary 的准入 + 脱敏 + 出网清单。
     """
+    # 出网闸门：任何 SDK 调用之前先判定模式，再脱敏，再记账。
+    data_boundary.require_cloud_allowed(stage, endpoint=base_url or "")
+    redacted, summary = data_boundary.redact_payload(
+        {"system": system, "user_turns": list(user_turns)})
+    system = redacted["system"]
+    user_turns = list(redacted["user_turns"])
+    data_boundary.record_manifest(data_boundary.build_outbound_manifest(
+        stage,
+        provider=protocol,
+        model=model,
+        endpoint=base_url or "",
+        payload_chars=len(system) + sum(len(t) for t in user_turns),
+        redaction_summary=summary,
+    ))
+
     if protocol == "anthropic":
         return _anthropic(base_url, api_key, model, system, user_turns,
                           temperature, max_tokens, thinking, timeout)
@@ -158,6 +180,7 @@ def _gemini(base_url, api_key, model, system, user_turns, temperature, max_token
 def list_models(protocol: str, base_url: str | None, api_key: str,
                 timeout: float = 10, headers: dict | None = None) -> list[str]:
     """某个地址上能用的模型 id，去重排序。失败抛 JevError，消息直接显示在设置页上。"""
+    data_boundary.require_cloud_allowed("drafting", endpoint=base_url or "")
     if protocol == "anthropic":
         import anthropic
 

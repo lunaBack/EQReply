@@ -10,10 +10,12 @@ try:
     from .draft import draft_candidates
     from .jev_client import JevError, ask
     from .questions import JUDGE_QUESTIONS, build_rank_question, build_state, guidance_text
+    from . import data_boundary
 except ImportError:
     from draft import draft_candidates
     from jev_client import JevError, ask
     from questions import JUDGE_QUESTIONS, build_rank_question, build_state, guidance_text
+    import data_boundary
 
 if __package__:
     from .rubric import questions_for, classify, ordered
@@ -65,21 +67,39 @@ def analyze(messages: list, persona: str, context_note: str = "",
     usage: dict = {}
     answers: dict = {}
     judged = False
-    try:
-        first = ask(state_a, dict(JUDGE_QUESTIONS), timeout=timeout,
-                    provider=jev_provider, model=jev_model)
+    intent_cloud = data_boundary.allows_cloud("intent")
+    draft_cloud = data_boundary.allows_cloud("drafting")
+    if not intent_cloud:
+        # 纯本地：判断不出网，走本地启发式，绝不调用 ask()
+        first = data_boundary.local_classify_intent(messages, context_note=context_note,
+                                                    keep=context, reply_to=reply_to)
         answers = first.get("answers") or {}
         _add_usage(usage, first.get("usage"))
         judged = True
-    except JevError:
-        pass  # 退回盲起草 + 老的一次合问；错误不打日志（里面可能带请求内容）
+    else:
+        try:
+            first = ask(state_a, dict(JUDGE_QUESTIONS), timeout=timeout,
+                        provider=jev_provider, model=jev_model)
+            answers = first.get("answers") or {}
+            _add_usage(usage, first.get("usage"))
+            judged = True
+        except data_boundary.LocalOnlyEgressError:
+            raise  # 边界策略拦下的出网不退回任何云端调用
+        except JevError:
+            pass  # 退回盲起草 + 老的一次合问；错误不打日志（里面可能带请求内容）
 
-    candidates = draft_candidates(messages, persona, context_note=context_note,
-                                  provider=provider, model=model,
-                                  base_url=base_url, timeout=timeout, keep=context,
-                                  reply_to=reply_to, thinking=thinking,
-                                  guidance=guidance_text(answers) if judged else None,
-                                  memory=memory)
+    if draft_cloud:
+        candidates = draft_candidates(messages, persona, context_note=context_note,
+                                      provider=provider, model=model,
+                                      base_url=base_url, timeout=timeout, keep=context,
+                                      reply_to=reply_to, thinking=thinking,
+                                      guidance=guidance_text(answers) if judged else None,
+                                      memory=memory)
+    else:
+        # 纯本地：起草不出网，用本地模板护栏
+        local_res = data_boundary.local_draft_replies(messages, persona,
+                                                      target=reply_to, keep=context)
+        candidates = local_res.get("candidates") or []
     if not candidates:  # 注入过滤可以把起草结果全扔掉；接着取 [0] 会 IndexError
         raise JevError("起草结果没有可用候选回复")
 
@@ -87,20 +107,24 @@ def analyze(messages: list, persona: str, context_note: str = "",
     if len(candidates) >= 2:  # 起草只给了 1 条就没什么可排的，判断题照问
         questions.update(build_rank_question(candidates))
     if judged or questions:
-        try:
-            enhanced = {"chat": {**state_c["chat"], "options": candidates}}
+        second = {}
+        if intent_cloud:  # 纯本地：排序不出网，保留 Stage A 的本地判断，按第一条推荐
             try:
-                second = ask(enhanced, {**questions, **questions_for(len(candidates))},
-                             timeout=timeout, provider=jev_provider, model=jev_model)
-            except JevError as exc:
-                if not questions or exc.status not in (400, 413, 422):
+                enhanced = {"chat": {**state_c["chat"], "options": candidates}}
+                try:
+                    second = ask(enhanced, {**questions, **questions_for(len(candidates))},
+                                 timeout=timeout, provider=jev_provider, model=jev_model)
+                except data_boundary.LocalOnlyEgressError:
                     raise
-                second = ask(state_c, questions, timeout=timeout,
-                             provider=jev_provider, model=jev_model)
-        except JevError:
-            if not judged:  # 老路只有这一次调用，挂了就是挂了
-                raise
-            second = {}  # 判断还在，只是没排上序：下面按第一条推荐
+                except JevError as exc:
+                    if not questions or exc.status not in (400, 413, 422):
+                        raise
+                    second = ask(state_c, questions, timeout=timeout,
+                                 provider=jev_provider, model=jev_model)
+            except JevError:
+                if not judged:  # 老路只有这一次调用，挂了就是挂了
+                    raise
+                second = {}  # 判断还在，只是没排上序：下面按第一条推荐
         answers = {**answers, **(second.get("answers") or {})}
         _add_usage(usage, second.get("usage"))
 

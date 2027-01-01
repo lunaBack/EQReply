@@ -22,9 +22,11 @@ from difflib import SequenceMatcher
 
 if __package__:
     from . import memory_layers
+    from . import data_boundary
     from .local_store import read_json, serialized as _serialized, write_json
 else:
     import memory_layers
+    import data_boundary
     from local_store import read_json, serialized as _serialized, write_json
 
 DEFAULT_ARCHIVE_LIMIT = 1000
@@ -904,6 +906,7 @@ def summarize_messages(previous_summary: str, messages: list[dict], *, provider:
                        thinking: bool = False, timeout: float = 90, removed=None,
                        stored=None, full=False) -> str:
     """调用当前起草模型做一次摘要；出错由调用方决定是否继续用旧摘要。"""
+    data_boundary.require_cloud_allowed("summarization", endpoint=base_url or "")
     try:
         from .jev_client import _api_key
         from .llm import chat
@@ -919,7 +922,7 @@ def summarize_messages(previous_summary: str, messages: list[dict], *, provider:
         SUMMARY_SYSTEM, [build_summary_user(previous_summary, messages)],
         temperature=0.2, max_tokens=4800 if thinking else 1800,
         thinking=thinking, extra_body=spec.extra(thinking),
-        headers=spec.headers, timeout=timeout,
+        headers=spec.headers, timeout=timeout, stage="summarization",
     )
     text = str(content or "").strip()
     text = re.sub(r"^```(?:json|markdown|md|text)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
@@ -1255,6 +1258,7 @@ def proofread_archive(store: MemoryStore, chat: str, *, provider: str,
     todo = list(msgs) if force else [m for m in msgs if m.get("needs_proofread")]
     if not todo:
         return {"checked": 0, "changed": 0, "deleted": 0, "examples": []}
+    data_boundary.require_cloud_allowed("proofreading", endpoint=base_url or "")
     spec = DRAFT_PROVIDERS[provider]
     key = _api_key(LLM_ENV)
     by_id = {int(m.get("id") or 0): m for m in msgs}
@@ -1286,7 +1290,7 @@ def proofread_archive(store: MemoryStore, chat: str, *, provider: str,
             PROOF_SYSTEM, [build_proof_user(window, focus)],
             temperature=0.1, max_tokens=1800 if thinking else 900,
             thinking=thinking, extra_body=spec.extra(thinking),
-            headers=spec.headers, timeout=timeout,
+            headers=spec.headers, timeout=timeout, stage="proofreading",
         )
         for item in _parse_proof_json(content):
             try:

@@ -26,6 +26,7 @@ if __package__ in (None, ""):  # 直接 python app/settings.py 跑自测时也�
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.providers import CUSTOM, DRAFT_PROVIDERS, JEV_ENV, JEV_PROVIDERS, LEGACY, LLM_ENV
+from core import data_boundary
 
 _ROOT = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
          else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -36,6 +37,7 @@ _DEFAULT_CONTEXT = 20
 _DEFAULT_JEV = "openrouter"
 _DEFAULT_DRAFT = "deepseek"
 _DEFAULT_MEMORY = True  # 长期记忆：本地存档 + 滚动摘要 + 相关历史检索
+_DEFAULT_INFERENCE_MODE = "hybrid"  # 数据边界：默认混合模式，出网前必过脱敏与清单
 
 # 旧 relationship 值 → 中文 context_note（v1 迁移用）；不在表里的自定义关系原样保留
 _RELATIONSHIP_NOTES = {
@@ -263,6 +265,22 @@ def debug_view() -> bool:
     return bool(_read("debug_view", False))
 
 
+def inference_mode() -> str:
+    """数据边界模式：hybrid（默认）或 local_only；脏值一律失败关闭到 local_only。"""
+    return data_boundary.normalize_mode(
+        _load().get("inference_mode"), default=_DEFAULT_INFERENCE_MODE)
+
+
+def cloud_stages() -> tuple[str, ...]:
+    """允许出网的阶段；ocr 永远不在里面，脏值直接丢掉。"""
+    return data_boundary.normalize_cloud_stages(_load().get("cloud_stages"))
+
+
+def sync_data_boundary() -> tuple[str, tuple[str, ...]]:
+    """把配置里的模式/阶段推进 core.data_boundary 的运行时状态。"""
+    return data_boundary.set_mode(inference_mode(), cloud_stages=cloud_stages())
+
+
 def _read_env(env_name: str) -> str:
     """进程环境优先；没有就读注册表并带进进程环境，之后 core/ 里按 os.environ 读就有了。"""
     v = os.environ.get(env_name, "").strip()
@@ -358,7 +376,9 @@ def save(persona_text: str | None = None, context_note_text: str | None = None,
          memory_enabled_on: bool | None = None,
          backfill_pages_n: int | None = None,
          semantic_enabled_on: bool | None = None,
-         embedding_model_text: str | None = None) -> None:
+         embedding_model_text: str | None = None,
+         inference_mode_text: str | None = None,
+         cloud_stages_list: list[str] | tuple[str, ...] | None = None) -> None:
     """每个参数为空/None = 保留当前值。两把 key 写进程环境 + HKCU\\Environment，不写任何文件。
 
     写出去的始终是 schema 2：schema/persona/context_note/context + 模型与开关，没有 relationship/style。
@@ -410,6 +430,11 @@ def save(persona_text: str | None = None, context_note_text: str | None = None,
                             else str(embedding_model_text).strip() or "baai/bge-m3"),
         "backfill_pages": (backfill_pages() if backfill_pages_n is None
                            else max(1, min(100, int(backfill_pages_n)))),
+        "inference_mode": (inference_mode() if inference_mode_text is None
+                           else data_boundary.normalize_mode(
+                               inference_mode_text, default=_DEFAULT_INFERENCE_MODE)),
+        "cloud_stages": list(cloud_stages() if cloud_stages_list is None
+                             else data_boundary.normalize_cloud_stages(cloud_stages_list)),
     }
     lang = raw.get("lang") if lang_text is None else lang_text.strip().lower()
     if lang is not None:
@@ -430,6 +455,8 @@ def save(persona_text: str | None = None, context_note_text: str | None = None,
                 os.remove(tmp_path)
             except OSError:
                 pass
+    if inference_mode_text is not None or cloud_stages_list is not None:
+        sync_data_boundary()
 
 
 if __name__ == "__main__":
@@ -578,5 +605,22 @@ if __name__ == "__main__":
                 json.dump({"schema": 2, "persona": "BOM 人设", "context_note": "BOM 备注",
                            "context": 20}, f, ensure_ascii=False)
             assert persona() == "BOM 人设" and context_note() == "BOM 备注" and context() == 20
+
+            # 9) 数据边界：默认 hybrid；保存/重读 local_only；脏值失败关闭；ocr 永不出网。
+            assert inference_mode() == "hybrid"
+            save(inference_mode_text="local_only")
+            assert inference_mode() == "local_only"
+            assert old_load()["inference_mode"] == "local_only"
+            assert data_boundary.get_mode() == data_boundary.MODE_LOCAL_ONLY
+            save(inference_mode_text="bogus")  # 脏值 → 失败关闭
+            assert inference_mode() == "local_only"
+            assert old_load()["inference_mode"] == "local_only"
+            save(inference_mode_text="hybrid", cloud_stages_list=["ocr", "intent"])
+            assert inference_mode() == "hybrid" and cloud_stages() == ("intent",)
+            assert old_load()["cloud_stages"] == ["intent"]
+            assert data_boundary.get_mode() == data_boundary.MODE_HYBRID
+            save()  # None = 保留现有
+            assert inference_mode() == "hybrid" and cloud_stages() == ("intent",)
+            data_boundary.reset_runtime_state()
 
     print("settings ok")

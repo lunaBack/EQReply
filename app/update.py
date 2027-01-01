@@ -123,7 +123,14 @@ def check_release(current: str, timeout=6) -> ReleaseInfo | None:
 
 def check_latest(current: str, timeout=6) -> tuple[str, str] | None:
     """current 不是纯数字版本（源码跑/开发版）→ 直接跳过，不发请求，源码用户不会被打扰。
+    本地模式下连请求都不发（core.data_boundary 判定），直接 None。
     latest 比 current 严格新才返回 (最新版本号, Release 页链接)；否则/任何异常都是 None。"""
+    try:
+        from core.data_boundary import MODE_LOCAL_ONLY, get_mode
+    except ImportError:  # 单独跑脚本、找不到 core 包时照旧能查更新
+        get_mode = None
+    if get_mode is not None and get_mode() == MODE_LOCAL_ONLY:
+        return None
     info = check_release(current, timeout=timeout)
     return (info.version, info.html_url) if info else None
 

@@ -38,6 +38,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
 from core import runtime, timing
+from core import data_boundary
 from app import settings, update, worker, chatapps
 from app.capture import find_chat_hwnd
 from app.fill import fill
@@ -76,6 +77,20 @@ memory_store = None
 backfill_on = None  # multiprocessing.Event，父进程置位时 worker 改发整屏快照
 HISTORY_MAX = 300
 preferences = None  # 仅在用户打开偏好窗口时创建，启动时不读统计文件
+
+
+def _sync_boundary():
+    """把设置页里的推理模式 / 云端阶段同步到 core.data_boundary 的运行时状态。
+
+    用 getattr 兜底：单测里 patch.multiple 出来的假 settings 没有这些属性时不炸。"""
+    fn = getattr(settings, "sync_data_boundary", None)
+    if callable(fn):
+        return fn()
+    mode_fn = getattr(settings, "inference_mode", None)
+    if callable(mode_fn):
+        stages_fn = getattr(settings, "cloud_stages", None)
+        return data_boundary.set_mode(mode_fn(), cloud_stages=stages_fn() if callable(stages_fn) else None)
+    return data_boundary.get_mode(), data_boundary.get_cloud_stages()
 
 
 def get_memory():
@@ -244,6 +259,7 @@ def prepare_memory(title, msgs, reply_to=None, *, keep=None):
     所有网络/读盘失败都吞掉——记忆挂了也要能正常回复。"""
     if not settings.memory_enabled():
         return None
+    _sync_boundary()
     try:
         store = get_memory()
     except Exception:
@@ -261,7 +277,7 @@ def prepare_memory(title, msgs, reply_to=None, *, keep=None):
                     recent_ids.append(int(m[3]))
                 except (TypeError, ValueError):
                     pass
-        if settings.semantic_enabled():
+        if settings.semantic_enabled() and data_boundary.allows_cloud("retrieval"):
             pending = queue.Queue()
             def retrieve():
                 try:
@@ -494,6 +510,9 @@ def maybe_summarize(title):
     """
     if state.get("backfill") or not title or title in summary_jobs or title in review_jobs:
         return
+    _sync_boundary()
+    if not data_boundary.allows_cloud("summarization"):
+        return  # 纯本地：摘要不出网
     if not settings.memory_enabled() or not settings.has_llm_key():
         return
     try:
@@ -542,6 +561,9 @@ def maybe_proofread(title, force=False):
     返回是否真的起了后台任务。"""
     if state.get("backfill") or not title or title in review_jobs or title in summary_jobs:
         return False
+    _sync_boundary()
+    if not data_boundary.allows_cloud("proofreading"):
+        return False  # 纯本地：校对不出网
     if not settings.memory_enabled() or not settings.has_llm_key():
         return False
     try:
@@ -586,6 +608,9 @@ def warm_semantics_bg(title):
     """后台预热语义检索缓存；失败静默（真正查询时还会再试并回退关键词）。"""
     if not title or title in warm_jobs:
         return False
+    _sync_boundary()
+    if not data_boundary.allows_cloud("retrieval"):
+        return False  # 纯本地：语义向量不出网
     if not settings.memory_enabled() or not settings.semantic_enabled():
         return False
     if not settings.has_llm_key():
@@ -622,6 +647,15 @@ def insight_bg(job, memory):
     if not judge_slots.acquire(blocking=False):
         return
     try:
+        _sync_boundary()
+        if not data_boundary.allows_cloud("intent"):
+            # 纯本地：判断不出网，走本地启发式，绝不调用 ask()
+            info = data_boundary.local_classify_intent(
+                guard.focus(job["msgs"], job["target"]),
+                context_note=settings.context_note(), keep=job["keep"],
+                reply_to=job["target"])
+            results.put((job, "insight", info.get("answers") or {}))
+            return
         context = build_state(guard.focus(job["msgs"],job["target"]), context_note=settings.context_note(), keep=job["keep"],
                               reply_to=job["target"], memory={"summary":(memory or {}).get("summary")})
         info = ask(context, dict(JUDGE_QUESTIONS), timeout=4, provider=settings.jev_provider(),
@@ -636,6 +670,7 @@ def insight_bg(job, memory):
 def analyze_bg(job):
     if state["job"] is not job:
         return
+    _sync_boundary()
     if not draft_slots.acquire(timeout=0.3):
         results.put((job, "error", "模型繁忙"))
         return
@@ -656,7 +691,7 @@ def analyze_bg(job):
             memory = dict(memory or {}, voice=job["style_hint"])
         if job.get("auto_hint") and settings.auto_learn():
             memory = dict(memory or {}, voice=job["auto_hint"])
-        if settings.has_jev_key():
+        if settings.has_jev_key() or not data_boundary.allows_cloud("intent"):
             threading.Thread(target=insight_bg, args=(job,memory), daemon=True).start()
         if job.get("profile"):
             memory = dict(memory or {}, contact=job["profile"])
@@ -723,7 +758,9 @@ def process_replies():
                 if title == ov.current_chat():
                     ov.update_insight(job["shown"])
             continue
-        if kind == "reply" and len(value.get("local", [])) == 3 and value.get("rejected"):
+        if kind == "reply" and value.get("source") == "local_only":
+            value.setdefault("reason", "纯本地模式（未连接云端）")
+        elif kind == "reply" and len(value.get("local", [])) == 3 and value.get("rejected"):
             value["reason"] = "原回复未通过检查"
         elif kind == "reply" and len(value.get("local", [])) == 3:
             kind, value = "error", "模型未返回有效回复"
@@ -765,6 +802,9 @@ def process_replies():
 
 def check_update_bg():
     """启动时后台查一次新版本，跟 analyze_bg 一个套路：网络调用在线程里，UI 只在 tick() 里动。"""
+    _sync_boundary()
+    if data_boundary.get_mode() == data_boundary.MODE_LOCAL_ONLY:
+        return  # 纯本地：版本检查不出网
     r = update.check_latest(VERSION)
     if r:
         update_result.put(r)
@@ -773,7 +813,8 @@ def check_update_bg():
 def start_analyze(title, msgs, *, profile=None, capture=None, sample_request=None):
     if state.get("backfill"):
         return  # 补录历史期间不触发模型，避免把旧消息当新消息回复
-    if not settings.has_llm_key():
+    _sync_boundary()
+    if not settings.has_llm_key() and data_boundary.allows_cloud("drafting"):
         state["job"] = None
         ov.set_busy(False)
         ov.set_status(lambda name=settings.draft_provider_name():
@@ -843,6 +884,9 @@ def refresh_analysis(*, profile=None):
 
 
 def start_rebuild(title, messages, done):
+    _sync_boundary()
+    if not data_boundary.allows_cloud("summarization"):
+        raise RuntimeError("当前为纯本地模式，已禁用云端摘要重建。")
     if chatapps.group_title(title) or chatapps.group_archive(messages or []):
         raise RuntimeError("当前版本仅支持私聊")
     if not settings.memory_enabled() or not settings.has_llm_key():
@@ -1348,6 +1392,7 @@ if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本�
                     os.environ[key] = saved
         except OSError:
             pass
+    _sync_boundary()
     ctypes.windll.user32.SetProcessDPIAware()
     q = multiprocessing.Queue()
     capture_on = multiprocessing.Event()  # 父子进程共用的开关，置位=采集
@@ -1411,10 +1456,11 @@ if __name__ == "__main__":  # Windows 的 spawn 会让子进程重新执行本�
         child = spawn_worker()
     if settings.debug_view():  # 上次开着就直接开回来
         set_debug(True)
-    if not settings.has_llm_key():
+    if not settings.has_llm_key() and data_boundary.allows_cloud("drafting"):
         ov.set_status("请先在设置中配置模型", "warning")
         ov.after(0, ov.open_settings)
-    if settings.check_update() and update.parse_version(VERSION):  # 开发版没有版本号，不查也不烦源码用户
+    if (settings.check_update() and update.parse_version(VERSION)
+            and data_boundary.get_mode() != data_boundary.MODE_LOCAL_ONLY):  # 开发版没有版本号，不查也不烦源码用户
         threading.Thread(target=check_update_bg, daemon=True).start()
     ov.after(50, tick)
     try:

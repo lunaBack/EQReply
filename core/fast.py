@@ -4,6 +4,7 @@ import time
 import json
 import re
 from . import draft, guard, tone, runtime, timing
+from . import data_boundary
 from .contact_profiles import confirmed_payload
 from .persona import build_persona_block, build_draft_user, SAFETY_RULES
 
@@ -115,6 +116,11 @@ def live(messages, persona, *, deadline, publish, stale, **options):
         return stale()
     if stale() or time.monotonic() >= deadline:
         raise TimeoutError
+    if not data_boundary.allows_cloud("drafting"):
+        # 纯本地：起草不出网，本地模板护栏 <1ms 直接返回
+        return data_boundary.local_draft_replies(messages, persona,
+                                                 target=options.get("target"),
+                                                 keep=options.get("keep", 20))
     return generate(messages, persona, **options, timeout=BUDGET, on_preview=show, cancelled=cancelled)
 
 
@@ -123,6 +129,8 @@ def generate(messages, persona, *, provider, model, base_url, keep, note, target
     focused = guard.focus(messages,target)
     if target and not focused:
         raise ValueError("找不到回复对象的发言")
+    if not data_boundary.allows_cloud("drafting"):
+        return data_boundary.local_draft_replies(messages, persona, target=target, keep=keep)
     contact = confirmed_payload((memory or {}).get("contact"))
     if target:
         # 群摘要与召回可能包含其他人的后续话题。
